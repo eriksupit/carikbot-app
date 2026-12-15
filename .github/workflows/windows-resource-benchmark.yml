@@ -1,0 +1,476 @@
+# Windows resource benchmark workflow for eriksupit/carikbot-app.
+# Measures installer size, installed disk footprint, process-tree RSS/Private RAM,
+# and CPU across 3 states (idle, pi bot with fake-llm, external agent CLI) on windows-latest.
+# Re-runnable on any upstream release tag via workflow_dispatch input `ref`.
+
+name: Windows Resource Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or upstream release tag to build and measure (e.g. v0.2.2)"
+        required: false
+        default: "v0.2.2"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-resource-benchmark
+  cancel-in-progress: false
+
+jobs:
+  measure-windows:
+    name: Measure PiBot Windows x64 footprint (${{ inputs.ref || 'v0.2.2' }})
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'v0.2.2' }}
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package Windows x64 release
+        run: pnpm --filter @pibot/desktop package -- --release --win --x64
+
+      - name: Install OpenAI Codex CLI (for State 3 external agent check)
+        id: codex_install
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          npm install -g @openai/codex
+          $ver = (& codex --version 2>&1 | Out-String).Trim()
+          Write-Host "codex --version => $ver"
+          "codex_version=$ver" >> $env:GITHUB_OUTPUT
+          "codex_installed=true" >> $env:GITHUB_OUTPUT
+
+      - name: Run 3-state Windows resource measurement
+        shell: pwsh
+        env:
+          TARGET_REF: ${{ inputs.ref || 'v0.2.2' }}
+          CODEX_INSTALLED: ${{ steps.codex_install.outputs.codex_installed || 'false' }}
+          CODEX_VERSION: ${{ steps.codex_install.outputs.codex_version || 'unavailable' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $benchRoot = Join-Path $env:RUNNER_TEMP "pibot-win-bench"
+          $dataDir = Join-Path $benchRoot "pibot-data"
+          $outDir = Join-Path $benchRoot "out"
+          New-Item -ItemType Directory -Force -Path $dataDir, $outDir | Out-Null
+
+          # 1. Host / runner specs
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $logicalCores = [int]$cs.NumberOfLogicalProcessors
+          $hostInfo = [ordered]@{
+            os_caption = $os.Caption
+            os_version = $os.Version
+            os_build = $os.BuildNumber
+            cpu_name = $cpu.Name
+            logical_cores = $logicalCores
+            total_ram_gb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 2)
+          }
+
+          # 2. Installer & installed disk footprint
+          $installer = Get-ChildItem -Path "apps\desktop\dist" -Recurse -File -Filter "PiBot-*.exe" |
+            Where-Object { $_.Name -notlike "*.blockmap" } |
+            Select-Object -First 1
+          if (-not $installer) { throw "Could not find PiBot-*.exe installer under apps/desktop/dist" }
+
+          $appExe = Get-ChildItem -Path "apps\desktop\dist" -Recurse -File -Filter "Pi Bot.exe" |
+            Select-Object -First 1
+          if (-not $appExe) { throw "Could not find unpacked Pi Bot.exe under apps/desktop/dist" }
+          $unpackedDir = $appExe.Directory.FullName
+
+          $unpackedFiles = Get-ChildItem -Path $unpackedDir -Recurse -File
+          $unpackedBytes = ($unpackedFiles | Measure-Object -Property Length -Sum).Sum
+          $topDiskEntries = Get-ChildItem -Path $unpackedDir | ForEach-Object {
+            if ($_.PSIsContainer) {
+              $sz = (Get-ChildItem -Path $_.FullName -Recurse -File | Measure-Object -Property Length -Sum).Sum
+            } else {
+              $sz = $_.Length
+            }
+            [ordered]@{ name = $_.Name; mb = [math]::Round(($sz / 1MB), 2) }
+          } | Sort-Object { $_.mb } -Descending | Select-Object -First 12
+
+          $resourcesDir = Join-Path $unpackedDir "resources"
+          $topResourceEntries = @()
+          if (Test-Path $resourcesDir) {
+            $topResourceEntries = Get-ChildItem -Path $resourcesDir | ForEach-Object {
+              if ($_.PSIsContainer) {
+                $sz = (Get-ChildItem -Path $_.FullName -Recurse -File | Measure-Object -Property Length -Sum).Sum
+              } else {
+                $sz = $_.Length
+              }
+              [ordered]@{ name = "resources/$($_.Name)"; mb = [math]::Round(($sz / 1MB), 2) }
+            } | Sort-Object { $_.mb } -Descending | Select-Object -First 10
+          }
+
+          $diskInfo = [ordered]@{
+            installer_name = $installer.Name
+            installer_mb = [math]::Round($installer.Length / 1MB, 2)
+            unpacked_dir = $unpackedDir
+            installed_mb = [math]::Round($unpackedBytes / 1MB, 2)
+            top_entries = $topDiskEntries
+            top_resources = $topResourceEntries
+          }
+
+          # Helper: sample entire Pi Bot process tree + detached app/data processes
+          function Get-AppProcessSnapshot {
+            param([int]$RootPid, [string]$AppDir, [string]$DataDirPath)
+            $all = Get-CimInstance Win32_Process
+            $byParent = @{}
+            foreach ($p in $all) {
+              $ppid = [int]$p.ParentProcessId
+              if (-not $byParent.ContainsKey($ppid)) { $byParent[$ppid] = New-Object System.Collections.ArrayList }
+              [void]$byParent[$ppid].Add($p)
+            }
+            $visited = New-Object System.Collections.Generic.HashSet[int]
+            $queue = New-Object System.Collections.Generic.Queue[int]
+            $queue.Enqueue($RootPid)
+            [void]$visited.Add($RootPid)
+
+            # Also seed any process whose executable or command line references AppDir or DataDirPath
+            foreach ($p in $all) {
+              $exe = [string]$p.ExecutablePath
+              $cmd = [string]$p.CommandLine
+              if (($exe -and $exe.StartsWith($AppDir, [System.StringComparison]::OrdinalIgnoreCase)) -or
+                  ($cmd -and ($cmd.IndexOf($AppDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                              $cmd.IndexOf($DataDirPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))) {
+                $pidInt = [int]$p.ProcessId
+                if ($visited.Add($pidInt)) { $queue.Enqueue($pidInt) }
+              }
+            }
+
+            while ($queue.Count -gt 0) {
+              $cur = $queue.Dequeue()
+              if ($byParent.ContainsKey($cur)) {
+                foreach ($child in $byParent[$cur]) {
+                  $cid = [int]$child.ProcessId
+                  if ($visited.Add($cid)) { $queue.Enqueue($cid) }
+                }
+              }
+            }
+
+            $matched = @()
+            $totalRss = 0.0
+            $totalPriv = 0.0
+            $totalCpuSec = 0.0
+            foreach ($p in $all) {
+              if (-not $visited.Contains([int]$p.ProcessId)) { continue }
+              $cmd = [string]$p.CommandLine
+              $role = "other"
+              if ([int]$p.ProcessId -eq $RootPid) { $role = "electron-main" }
+              elseif ($cmd -match "--type=renderer") { $role = "electron-renderer" }
+              elseif ($cmd -match "--type=gpu-process") { $role = "electron-gpu" }
+              elseif ($cmd -match "--type=utility") { $role = "electron-utility" }
+              elseif ($cmd -match "background|brain") { $role = "brain-background" }
+              elseif ($cmd -match "codex|claude|acp") { $role = "external-agent" }
+              elseif ($p.Name -match "node") { $role = "node-child" }
+
+              $rssMb = [math]::Round(([double]$p.WorkingSetSize) / 1MB, 2)
+              $privMb = [math]::Round(([double]$p.PrivatePageCount) / 1MB, 2)
+              $cpuSec = [math]::Round(([double]$p.KernelModeTime + [double]$p.UserModeTime) / 10000000.0, 3)
+              $totalRss += $rssMb
+              $totalPriv += $privMb
+              $totalCpuSec += $cpuSec
+              $matched += [ordered]@{
+                pid = [int]$p.ProcessId
+                name = $p.Name
+                role = $role
+                rss_mb = $rssMb
+                private_mb = $privMb
+                cpu_sec = $cpuSec
+              }
+            }
+
+            return [ordered]@{
+              ts = (Get-Date).ToString("o")
+              process_count = $matched.Count
+              total_rss_mb = [math]::Round($totalRss, 2)
+              total_private_mb = [math]::Round($totalPriv, 2)
+              total_cpu_sec = [math]::Round($totalCpuSec, 3)
+              processes = ($matched | Sort-Object { $_.rss_mb } -Descending)
+            }
+          }
+
+          function Summarize-Samples {
+            param($Samples, [double]$WallSeconds, [int]$Cores)
+            $rssList = @($Samples | ForEach-Object { $_.total_rss_mb })
+            $privList = @($Samples | ForEach-Object { $_.total_private_mb })
+            $firstCpu = [double]$Samples[0].total_cpu_sec
+            $lastCpu = [double]$Samples[$Samples.Count - 1].total_cpu_sec
+            $deltaCpu = [math]::Max(0.0, $lastCpu - $firstCpu)
+            $cpuPctSingleCore = if ($WallSeconds -gt 0) { [math]::Round(($deltaCpu / $WallSeconds) * 100.0, 1) } else { 0.0 }
+            $cpuPctTotalHost = if ($WallSeconds -gt 0 -and $Cores -gt 0) { [math]::Round(($deltaCpu / ($WallSeconds * $Cores)) * 100.0, 1) } else { 0.0 }
+            $peakSample = $Samples | Sort-Object { $_.total_rss_mb } -Descending | Select-Object -First 1
+            return [ordered]@{
+              sample_count = $Samples.Count
+              avg_rss_mb = [math]::Round((($rssList | Measure-Object -Average).Average), 2)
+              peak_rss_mb = [math]::Round((($rssList | Measure-Object -Maximum).Maximum), 2)
+              avg_private_mb = [math]::Round((($privList | Measure-Object -Average).Average), 2)
+              peak_private_mb = [math]::Round((($privList | Measure-Object -Maximum).Maximum), 2)
+              cpu_delta_sec = [math]::Round($deltaCpu, 3)
+              cpu_pct_of_1_core = $cpuPctSingleCore
+              cpu_pct_of_host = $cpuPctTotalHost
+              peak_process_count = $peakSample.process_count
+              peak_processes = $peakSample.processes
+            }
+          }
+
+          # 3. Launch packaged Pi Bot.exe with isolated PIBOT_DATA_DIR
+          $env:PIBOT_DATA_DIR = $dataDir
+          $proc = Start-Process -FilePath $appExe.FullName -PassThru
+          Write-Host "Started Pi Bot.exe PID=$($proc.Id) with PIBOT_DATA_DIR=$dataDir"
+
+          $ownerJson = Join-Path $dataDir "background-runtime\owner.json"
+          $deadline = (Get-Date).AddSeconds(90)
+          while (-not (Test-Path $ownerJson) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 1
+          }
+          if (-not (Test-Path $ownerJson)) {
+            throw "Timed out waiting for background-runtime/owner.json under $dataDir"
+          }
+          Write-Host "Background owner ready: $ownerJson"
+
+          # --- STATE 1: IDLE ---
+          Write-Host "=== State 1: Idle (settling 15s, then 5 samples @ 3s) ==="
+          Start-Sleep -Seconds 15
+          $idleSamples = @()
+          $t0 = Get-Date
+          for ($i = 0; $i -lt 5; $i++) {
+            $idleSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+            if ($i -lt 4) { Start-Sleep -Seconds 3 }
+          }
+          $idleWall = ((Get-Date) - $t0).TotalSeconds
+          $stateIdle = Summarize-Samples -Samples $idleSamples -WallSeconds $idleWall -Cores $logicalCores
+
+          # Write Node driver inside repo root so relative ./packages/* imports resolve
+          $driverPath = Join-Path (Get-Location).Path "bench-driver.tmp.ts"
+          @'
+          import { setTimeout as delay } from "node:timers/promises";
+          import { join } from "node:path";
+          import { createPeer, Events, Methods, type BackgroundWire } from "./packages/protocol/src/index.ts";
+          import { connectBackground, readDescriptor } from "./packages/sdk/src/node/index.ts";
+          import { startFakeLlm } from "./tools/fake-llm/index.ts";
+
+          const mode = process.argv[2];
+          const dataDir = process.argv[3];
+          const logDir = process.argv[4];
+          const ac = new AbortController();
+
+          async function connect() {
+            const descriptor = await readDescriptor(dataDir, undefined, ac.signal);
+            const listeners = new Set<(m: unknown) => void>();
+            const conn = await connectBackground(dataDir, descriptor.version, (msg: BackgroundWire) => {
+              if (msg.kind === "business") {
+                for (const fn of listeners) fn(msg.message);
+              }
+            });
+            const peer = createPeer({
+              methods: Methods,
+              events: Events,
+              port: {
+                send(message) { conn.send({ kind: "business", message }); },
+                onMessage(listener) {
+                  listeners.add(listener);
+                  return () => listeners.delete(listener);
+                },
+              },
+            });
+            return { peer, close: () => conn.close() };
+          }
+
+          async function waitIdle(peer: any, botId: string, timeoutMs = 60_000) {
+            const end = Date.now() + timeoutMs;
+            while (Date.now() < end) {
+              const runs = await peer.call("chat.runs", { botId });
+              if (runs.every((r: any) => r.status !== "queued" && r.status !== "running")) return runs;
+              await delay(250);
+            }
+            throw new Error("Timed out waiting for chat.runs to settle");
+          }
+
+          if (mode === "pi-fake-llm") {
+            const llm = await startFakeLlm({
+              port: 0,
+              logDirectory: join(logDir, "fake-llm"),
+              scenario: {
+                replies: [
+                  { text: "Ringkasan uji 1: ".repeat(120), delayMs: 2500 },
+                  { text: "Ringkasan uji 2: ".repeat(120), delayMs: 2500 },
+                  { text: "Ringkasan uji 3: ".repeat(120), delayMs: 2500 },
+                ],
+              },
+            });
+            const { peer, close } = await connect();
+            try {
+              const upserted = await peer.call("customProviders.upsert", {
+                name: "Bench Fake LLM",
+                baseUrl: `${llm.url}/v1`,
+                api: "openai-completions",
+                apiKey: "bench-synthetic-key",
+                models: [{ id: "bench-model", contextWindow: 65536, maxTokens: 2048 }],
+              });
+              await peer.call("settings.set", {
+                defaultModel: { provider: upserted.id, id: "bench-model", thinkingLevel: "off" },
+                auxiliaryModel: null,
+              });
+              const bots = await peer.call("bots.list", {});
+              const mainBot = bots.find((b: any) => b.isMain);
+              if (!mainBot) throw new Error("Main bot not found");
+              for (let i = 1; i <= 3; i++) {
+                await peer.call("chat.send", { botId: mainBot.id, text: `Benchmark turn ${i}: ringkas isi folder kerja.` });
+                await waitIdle(peer, mainBot.id);
+              }
+              console.log(JSON.stringify({ ok: true, mode, turns: 3, requests: llm.counts() }));
+            } finally {
+              close();
+              await llm.stop();
+            }
+          } else if (mode === "external-codex") {
+            const { peer, close } = await connect();
+            try {
+              const detected = await peer.call("externalAgents.detect", {});
+              const codexEntry = Array.isArray(detected) ? detected.find((a: any) => a.id === "codex" || a.agentId === "codex") : null;
+              let adapterResult: unknown = null;
+              let createResult: any = null;
+              let turnOutcome = "not_started";
+              try {
+                adapterResult = await peer.call("externalAgents.installAdapter", { agentId: "codex" }, { timeoutMs: 120_000 });
+              } catch (e: any) {
+                adapterResult = { error: String(e?.message || e) };
+              }
+              try {
+                await peer.call("externalAgents.confirmUnisolated", { agentId: "codex", confirmed: true }).catch(() => undefined);
+                createResult = await peer.call("externalAgents.createBot", { agentId: "codex" }, { timeoutMs: 60_000 });
+                await peer.call("externalAgents.confirmUnisolated", { agentId: "codex", botId: createResult.botId, confirmed: true }).catch(() => undefined);
+                await peer.call("chat.send", { botId: createResult.botId, text: "Ping external agent benchmark." });
+                const runs = await waitIdle(peer, createResult.botId, 45_000).catch((e: any) => [{ error: String(e?.message || e) }]);
+                turnOutcome = JSON.stringify(runs);
+              } catch (e: any) {
+                turnOutcome = `error:${String(e?.message || e)}`;
+              }
+              console.log(JSON.stringify({ ok: true, mode, codexDetected: Boolean(codexEntry), adapterResult, createResult, turnOutcome }));
+            } finally {
+              close();
+            }
+          }
+          '@ | Set-Content -Path $driverPath -Encoding UTF8
+
+          # --- STATE 2: ONE PI BOT WORKING (FAKE-LLM) ---
+          Write-Host "=== State 2: Pi bot working (fake-llm) ==="
+          $piOut = Join-Path $outDir "pi-driver.log"
+          $piErr = Join-Path $outDir "pi-driver.err"
+          $piJob = Start-Process -FilePath "node" -ArgumentList @($driverPath, "pi-fake-llm", $dataDir, $outDir) -WorkingDirectory (Get-Location).Path -RedirectStandardOutput $piOut -RedirectStandardError $piErr -PassThru
+          $piSamples = @()
+          $t1 = Get-Date
+          while (-not $piJob.HasExited) {
+            $piSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+            Start-Sleep -Seconds 1
+          }
+          $piSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+          $piWall = ((Get-Date) - $t1).TotalSeconds
+          $statePi = Summarize-Samples -Samples $piSamples -WallSeconds $piWall -Cores $logicalCores
+          $statePi["driver_exit_code"] = $piJob.ExitCode
+          $statePi["driver_stdout"] = (Get-Content $piOut -Raw -ErrorAction SilentlyContinue)
+          $statePi["driver_stderr"] = (Get-Content $piErr -Raw -ErrorAction SilentlyContinue)
+
+          # --- STATE 3: EXTERNAL AGENT (CODEX CLI ON WINDOWS) ---
+          Write-Host "=== State 3: External agent (Codex CLI) ==="
+          $stateExt = [ordered]@{
+            attempted = ($env:CODEX_INSTALLED -eq "true")
+            codex_version = $env:CODEX_VERSION
+          }
+          if ($env:CODEX_INSTALLED -eq "true") {
+            $extOut = Join-Path $outDir "ext-driver.log"
+            $extErr = Join-Path $outDir "ext-driver.err"
+            $extJob = Start-Process -FilePath "node" -ArgumentList @($driverPath, "external-codex", $dataDir, $outDir) -WorkingDirectory (Get-Location).Path -RedirectStandardOutput $extOut -RedirectStandardError $extErr -PassThru
+            $extSamples = @()
+            $t2 = Get-Date
+            while (-not $extJob.HasExited) {
+              $extSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+              Start-Sleep -Seconds 1
+            }
+            $extSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+            $extWall = ((Get-Date) - $t2).TotalSeconds
+            $extSummary = Summarize-Samples -Samples $extSamples -WallSeconds $extWall -Cores $logicalCores
+            foreach ($k in $extSummary.Keys) { $stateExt[$k] = $extSummary[$k] }
+            $stateExt["driver_exit_code"] = $extJob.ExitCode
+            $stateExt["driver_stdout"] = (Get-Content $extOut -Raw -ErrorAction SilentlyContinue)
+            $stateExt["driver_stderr"] = (Get-Content $extErr -Raw -ErrorAction SilentlyContinue)
+          }
+
+          # Shutdown Pi Bot cleanly and remove temporary driver script
+          Remove-Item -Path $driverPath -Force -ErrorAction SilentlyContinue
+          try {
+            $snapEnd = Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+            foreach ($p in $snapEnd.processes) {
+              Stop-Process -Id $p.pid -Force -ErrorAction SilentlyContinue
+            }
+          } catch {}
+
+          $report = [ordered]@{
+            measured_at_utc = (Get-Date).ToUniversalTime().ToString("o")
+            target_ref = $env:TARGET_REF
+            git_sha = (git rev-parse HEAD).Trim()
+            github_run_id = $env:GITHUB_RUN_ID
+            github_run_url = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
+            host = $hostInfo
+            disk = $diskInfo
+            states = [ordered]@{
+              idle = $stateIdle
+              pi_working_fake_llm = $statePi
+              external_agent_codex = $stateExt
+            }
+          }
+
+          $jsonPath = Join-Path $outDir "windows-resource-report.json"
+          $mdPath = Join-Path $outDir "windows-resource-report.md"
+          $report | ConvertTo-Json -Depth 10 | Set-Content -Path $jsonPath -Encoding UTF8
+
+          $md = @"
+          # PiBot Windows x64 Resource Benchmark ($($report.target_ref))
+
+          - **Commit:** ``$($report.git_sha)``
+          - **Run:** $($report.github_run_url)
+          - **Runner:** $($hostInfo.os_caption) (Build $($hostInfo.os_build)), $($hostInfo.cpu_name), $($hostInfo.logical_cores) logical cores, $($hostInfo.total_ram_gb) GB RAM
+          - **Installer:** ``$($diskInfo.installer_name)`` — **$($diskInfo.installer_mb) MB**
+          - **Installed (unpacked):** **$($diskInfo.installed_mb) MB**
+
+          ## Process Memory & CPU Summary
+
+          | State | Avg RSS (MB) | Peak RSS (MB) | Peak Private (MB) | Peak Procs | CPU % (1 core) | CPU % (host) |
+          | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+          | Idle | $($stateIdle.avg_rss_mb) | $($stateIdle.peak_rss_mb) | $($stateIdle.peak_private_mb) | $($stateIdle.peak_process_count) | $($stateIdle.cpu_pct_of_1_core)% | $($stateIdle.cpu_pct_of_host)% |
+          | Pi bot (`fake-llm`) | $($statePi.avg_rss_mb) | $($statePi.peak_rss_mb) | $($statePi.peak_private_mb) | $($statePi.peak_process_count) | $($statePi.cpu_pct_of_1_core)% | $($statePi.cpu_pct_of_host)% |
+          | External agent (Codex) | $($stateExt.avg_rss_mb) | $($stateExt.peak_rss_mb) | $($stateExt.peak_private_mb) | $($stateExt.peak_process_count) | $($stateExt.cpu_pct_of_1_core)% | $($stateExt.cpu_pct_of_host)% |
+          "@
+          $md | Set-Content -Path $mdPath -Encoding UTF8
+          $md | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          Get-Content $jsonPath
+
+      - name: Upload benchmark report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-resource-benchmark
+          path: |
+            ${{ runner.temp }}\pibot-win-bench\out\windows-resource-report.json
+            ${{ runner.temp }}\pibot-win-bench\out\windows-resource-report.md
+            ${{ runner.temp }}\pibot-win-bench\out\*.log
+            ${{ runner.temp }}\pibot-win-bench\out\*.err
+          if-no-files-found: warn
