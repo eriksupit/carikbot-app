@@ -374,6 +374,12 @@ jobs:
               const bots = await peer.call("bots.list", {});
               const mainBot = bots.find((b: any) => b.isMain);
               if (!mainBot) throw new Error("Main bot not found");
+              await peer.call("bots.update", {
+                botId: mainBot.id,
+                modelProvider: upserted.id,
+                modelId: "bench-model",
+                thinkingLevel: "off",
+              });
               for (let i = 1; i <= 3; i++) {
                 await peer.call("chat.send", { botId: mainBot.id, newTopic: i === 1 ? true : undefined, text: `Benchmark turn ${i}: ringkas isi folder kerja.` });
                 await waitIdle(peer, mainBot.id);
@@ -503,7 +509,7 @@ jobs:
           | State | Avg RSS (MB) | Peak RSS (MB) | Peak Private (MB) | Peak Procs | CPU % (1 core) | CPU % (host) |
           | --- | ---: | ---: | ---: | ---: | ---: | ---: |
           | Idle | $($stateIdle.avg_rss_mb) | $($stateIdle.peak_rss_mb) | $($stateIdle.peak_private_mb) | $($stateIdle.peak_process_count) | $($stateIdle.cpu_pct_of_1_core)% | $($stateIdle.cpu_pct_of_host)% |
-          | Pi bot (`fake-llm`) | $($statePi.avg_rss_mb) | $($statePi.peak_rss_mb) | $($statePi.peak_private_mb) | $($statePi.peak_process_count) | $($statePi.cpu_pct_of_1_core)% | $($statePi.cpu_pct_of_host)% |
+          | Pi bot (``fake-llm``) | $($statePi.avg_rss_mb) | $($statePi.peak_rss_mb) | $($statePi.peak_private_mb) | $($statePi.peak_process_count) | $($statePi.cpu_pct_of_1_core)% | $($statePi.cpu_pct_of_host)% |
           | External agent (Codex) | $($stateExt.avg_rss_mb) | $($stateExt.peak_rss_mb) | $($stateExt.peak_private_mb) | $($stateExt.peak_process_count) | $($stateExt.cpu_pct_of_1_core)% | $($stateExt.cpu_pct_of_host)% |
           "@
           $md | Set-Content -Path $mdPath -Encoding UTF8
