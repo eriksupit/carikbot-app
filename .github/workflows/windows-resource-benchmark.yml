@@ -66,7 +66,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $benchRoot = Join-Path $env:RUNNER_TEMP "pibot-win-bench"
-          $dataDir = Join-Path $benchRoot "pibot-data"
+          $dataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pb-win-bench-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
           $outDir = Join-Path $benchRoot "out"
           New-Item -ItemType Directory -Force -Path $dataDir, $outDir | Out-Null
 
@@ -231,9 +231,12 @@ jobs:
             }
           }
 
-          # 3. Launch packaged Pi Bot.exe with isolated PIBOT_DATA_DIR
+          # 3. Launch packaged Pi Bot.exe with isolated user-owned PIBOT_DATA_DIR
           $env:PIBOT_DATA_DIR = $dataDir
-          $proc = Start-Process -FilePath $appExe.FullName -PassThru
+          $env:ELECTRON_ENABLE_LOGGING = "1"
+          $appOut = Join-Path $outDir "pibot-app.out.log"
+          $appErr = Join-Path $outDir "pibot-app.err.log"
+          $proc = Start-Process -FilePath $appExe.FullName -ArgumentList @("--no-first-run", "--user-data-dir=$dataDir") -RedirectStandardOutput $appOut -RedirectStandardError $appErr -PassThru
           Write-Host "Started Pi Bot.exe PID=$($proc.Id) with PIBOT_DATA_DIR=$dataDir"
 
           $ownerJson = Join-Path $dataDir "background-runtime\owner.json"
@@ -242,6 +245,17 @@ jobs:
             Start-Sleep -Seconds 1
           }
           if (-not (Test-Path $ownerJson)) {
+            Write-Host "=== Diagnostics on owner.json timeout ==="
+            Write-Host "Pi Bot.exe HasExited=$($proc.HasExited) ExitCode=$($proc.ExitCode)"
+            Get-ChildItem -Path $dataDir -Recurse -ErrorAction SilentlyContinue | Select-Object FullName | Format-Table -AutoSize
+            foreach ($logFile in (Get-ChildItem -Path $dataDir -Recurse -File -Filter "*.log" -ErrorAction SilentlyContinue)) {
+              Write-Host "--- $($logFile.FullName) ---"
+              Get-Content $logFile.FullName -Tail 40 -ErrorAction SilentlyContinue
+            }
+            Write-Host "--- pibot-app.err.log ---"
+            Get-Content $appErr -Tail 40 -ErrorAction SilentlyContinue
+            Write-Host "--- pibot-app.out.log ---"
+            Get-Content $appOut -Tail 40 -ErrorAction SilentlyContinue
             throw "Timed out waiting for background-runtime/owner.json under $dataDir"
           }
           Write-Host "Background owner ready: $ownerJson"
