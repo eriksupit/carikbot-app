@@ -1,0 +1,112 @@
+# Upstream release-tag sync workflow for eriksupit/carikbot-app.
+#
+# IMPORTANT FOR FORKS:
+# 1. GitHub disables Actions on forks by default. Enable Actions manually in
+#    the repository's "Actions" tab before scheduled or manual runs will work.
+# 2. In Settings -> Actions -> General -> Workflow permissions, enable
+#    "Read and write permissions" and "Allow GitHub Actions to create and
+#    approve pull requests".
+#
+# Policy:
+# - Tracks the latest published upstream GitHub release tag (NOT upstream main).
+# - Fast-forwards `main` to that release tag commit only.
+# - Opens (or updates) a pull request `main -> carikbot` titled
+#   `sync: upstream <tag>`.
+# - Never auto-merges. The owner merges after project checks pass.
+
+name: Upstream Release Sync
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream-release:
+    name: Sync latest w01fb0ss/PiBot release tag
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM_REPO: w01fb0ss/PiBot
+    steps:
+      - name: Checkout carikbot branch
+        uses: actions/checkout@v4
+        with:
+          ref: carikbot
+          fetch-depth: 0
+
+      - name: Fetch upstream release tags and origin branches
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream --tags --prune
+          git fetch origin main carikbot
+
+      - name: Resolve latest upstream release tag
+        id: release
+        run: |
+          LATEST_TAG="$(gh release view --repo "${UPSTREAM_REPO}" --json tagName --jq '.tagName')"
+          if [ -z "${LATEST_TAG}" ]; then
+            echo "::error::Failed to resolve latest upstream release tag from ${UPSTREAM_REPO}"
+            exit 1
+          fi
+          TARGET_SHA="$(git rev-parse "${LATEST_TAG}^{commit}")"
+          MAIN_SHA="$(git rev-parse origin/main)"
+          echo "tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "main_sha=${MAIN_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Latest upstream release tag: ${LATEST_TAG} (${TARGET_SHA})"
+          echo "Current origin/main commit:  ${MAIN_SHA}"
+
+      - name: Fast-forward main to latest upstream release tag
+        if: steps.release.outputs.main_sha != steps.release.outputs.target_sha
+        run: |
+          LATEST_TAG="${{ steps.release.outputs.tag }}"
+          TARGET_SHA="${{ steps.release.outputs.target_sha }}"
+          MAIN_SHA="${{ steps.release.outputs.main_sha }}"
+
+          if ! git merge-base --is-ancestor "${MAIN_SHA}" "${TARGET_SHA}"; then
+            echo "::error::origin/main (${MAIN_SHA}) is not an ancestor of ${LATEST_TAG} (${TARGET_SHA}). Refusing non-fast-forward update."
+            exit 1
+          fi
+
+          git checkout -B main origin/main
+          git merge --ff-only "${TARGET_SHA}"
+          git push origin main
+          git push origin "refs/tags/${LATEST_TAG}"
+
+      - name: Open or update pull request main -> carikbot (no auto-merge)
+        run: |
+          LATEST_TAG="${{ steps.release.outputs.tag }}"
+          TARGET_SHA="${{ steps.release.outputs.target_sha }}"
+
+          if git merge-base --is-ancestor "${TARGET_SHA}" origin/carikbot; then
+            echo "Branch carikbot already contains ${LATEST_TAG} (${TARGET_SHA}). No PR needed."
+            exit 0
+          fi
+
+          PR_TITLE="sync: upstream ${LATEST_TAG}"
+          PR_BODY="$(cat <<EOF
+          Sinkronisasi tag rilis upstream \`${UPSTREAM_REPO}@${LATEST_TAG}\` (\`${TARGET_SHA}\`) dari \`main\` ke \`carikbot\`.
+
+          ## Kebijakan
+          - PR ini **tidak pernah** di-auto-merge.
+          - Pemilik menggabungkan PR setelah seluruh pemeriksaan proyek (\`pnpm check:no-install\`) lulus dan konflik diselesaikan.
+          - Lihat \`docs/upstream-sync.md\` di vault \`cbot\` untuk prosedur manual dan pemeriksaan penyimpangan (\`git diff main...carikbot --stat\`).
+          EOF
+          )"
+
+          EXISTING_PR="$(gh pr list --base carikbot --head main --state open --json number --jq '.[0].number')"
+          if [ -n "${EXISTING_PR}" ] && [ "${EXISTING_PR}" != "null" ]; then
+            gh pr edit "${EXISTING_PR}" --title "${PR_TITLE}" --body "${PR_BODY}"
+            echo "Updated existing sync PR #${EXISTING_PR} to ${PR_TITLE}"
+          else
+            gh pr create --base carikbot --head main --title "${PR_TITLE}" --body "${PR_BODY}"
+          fi
