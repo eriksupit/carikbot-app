@@ -128,9 +128,9 @@ jobs:
             top_resources = $topResourceEntries
           }
 
-          # Helper: sample entire Pi Bot process tree + detached app/data processes
+          # Helper: sample entire Pi Bot process tree + detached app/data processes (excluding bench driver)
           function Get-AppProcessSnapshot {
-            param([int]$RootPid, [string]$AppDir, [string]$DataDirPath)
+            param([int]$RootPid, [string]$AppDir, [string]$DataDirPath, [int]$ExcludePid = 0)
             $all = Get-CimInstance Win32_Process
             $byParent = @{}
             foreach ($p in $all) {
@@ -145,12 +145,14 @@ jobs:
 
             # Also seed any process whose executable or command line references AppDir or DataDirPath
             foreach ($p in $all) {
+              $pidInt = [int]$p.ProcessId
+              if ($ExcludePid -gt 0 -and ($pidInt -eq $ExcludePid -or [int]$p.ParentProcessId -eq $ExcludePid)) { continue }
               $exe = [string]$p.ExecutablePath
               $cmd = [string]$p.CommandLine
+              if ($cmd -and $cmd.IndexOf("bench-driver.tmp.ts", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { continue }
               if (($exe -and $exe.StartsWith($AppDir, [System.StringComparison]::OrdinalIgnoreCase)) -or
                   ($cmd -and ($cmd.IndexOf($AppDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                               $cmd.IndexOf($DataDirPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))) {
-                $pidInt = [int]$p.ProcessId
                 if ($visited.Add($pidInt)) { $queue.Enqueue($pidInt) }
               }
             }
@@ -275,10 +277,11 @@ jobs:
           # Write Node driver inside repo root so relative ./packages/* imports resolve
           $driverPath = Join-Path (Get-Location).Path "bench-driver.tmp.ts"
           @'
+          import { readFile } from "node:fs/promises";
           import { setTimeout as delay } from "node:timers/promises";
           import { join } from "node:path";
           import { createPeer, Events, Methods, type BackgroundWire } from "./packages/protocol/src/index.ts";
-          import { connectBackground, readDescriptor } from "./packages/sdk/src/node/index.ts";
+          import { type BackgroundDiscovery, connectBackground, readDescriptor } from "./packages/sdk/src/node/index.ts";
           import { startFakeLlm } from "./tools/fake-llm/index.ts";
 
           const mode = process.argv[2];
@@ -286,14 +289,29 @@ jobs:
           const logDir = process.argv[4];
           const ac = new AbortController();
 
+          const discovery: BackgroundDiscovery = {
+            async read(dir: string) {
+              return JSON.parse(await readFile(join(dir, "background-runtime", "owner.json"), "utf8"));
+            },
+            async validateOwner() {},
+          };
+
           async function connect() {
-            const descriptor = await readDescriptor(dataDir, undefined, ac.signal);
+            const descriptor = await readDescriptor(dataDir, discovery, ac.signal);
             const listeners = new Set<(m: unknown) => void>();
-            const conn = await connectBackground(dataDir, descriptor.version, (msg: BackgroundWire) => {
-              if (msg.kind === "business") {
-                for (const fn of listeners) fn(msg.message);
-              }
-            });
+            const conn = await connectBackground(
+              dataDir,
+              descriptor.version,
+              (msg: BackgroundWire) => {
+                if (msg.kind === "business") {
+                  for (const fn of listeners) fn(msg.message);
+                }
+              },
+              () => {},
+              ac.signal,
+              undefined,
+              discovery,
+            );
             const peer = createPeer({
               methods: Methods,
               events: Events,
@@ -393,10 +411,10 @@ jobs:
           $piSamples = @()
           $t1 = Get-Date
           while (-not $piJob.HasExited) {
-            $piSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+            $piSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir -ExcludePid $piJob.Id
             Start-Sleep -Seconds 1
           }
-          $piSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+          $piSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir -ExcludePid $piJob.Id
           $piWall = ((Get-Date) - $t1).TotalSeconds
           $statePi = Summarize-Samples -Samples $piSamples -WallSeconds $piWall -Cores $logicalCores
           $statePi["driver_exit_code"] = $piJob.ExitCode
@@ -416,10 +434,10 @@ jobs:
             $extSamples = @()
             $t2 = Get-Date
             while (-not $extJob.HasExited) {
-              $extSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+              $extSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir -ExcludePid $extJob.Id
               Start-Sleep -Seconds 1
             }
-            $extSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+            $extSamples += Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir -ExcludePid $extJob.Id
             $extWall = ((Get-Date) - $t2).TotalSeconds
             $extSummary = Summarize-Samples -Samples $extSamples -WallSeconds $extWall -Cores $logicalCores
             foreach ($k in $extSummary.Keys) { $stateExt[$k] = $extSummary[$k] }
