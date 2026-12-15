@@ -280,7 +280,7 @@ jobs:
           import { readFile } from "node:fs/promises";
           import { setTimeout as delay } from "node:timers/promises";
           import { join } from "node:path";
-          import { createPeer, Events, Methods, type BackgroundWire } from "./packages/protocol/src/index.ts";
+          import { createPeer, Events, Methods, type BackgroundWire, type Port } from "./packages/protocol/src/index.ts";
           import { type BackgroundDiscovery, connectBackground, readDescriptor } from "./packages/sdk/src/node/index.ts";
           import { startFakeLlm } from "./tools/fake-llm/index.ts";
 
@@ -312,18 +312,27 @@ jobs:
               undefined,
               discovery,
             );
-            const peer = createPeer({
-              methods: Methods,
-              events: Events,
-              port: {
-                send(message) { conn.send({ kind: "business", message }); },
-                onMessage(listener) {
-                  listeners.add(listener);
-                  return () => listeners.delete(listener);
-                },
+            await conn.control({ type: "attach" }, ac.signal);
+            const port: Port = {
+              post(message) {
+                conn.send({ kind: "business", message });
               },
-            });
-            return { peer, close: () => conn.close() };
+              onMessage(listener) {
+                listeners.add(listener);
+                return () => {
+                  listeners.delete(listener);
+                };
+              },
+            };
+            const peer = createPeer(port, { methods: Methods, events: Events, timeoutMs: 120_000 });
+            const close = async () => {
+              peer.dispose();
+              try {
+                await conn.control({ type: "detach" }, AbortSignal.timeout(3_000));
+              } catch {}
+              conn.close();
+            };
+            return { peer, close };
           }
 
           async function waitIdle(peer: any, botId: string, timeoutMs = 60_000) {
