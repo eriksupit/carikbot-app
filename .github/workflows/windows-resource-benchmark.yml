@@ -64,6 +64,7 @@ jobs:
           CODEX_VERSION: ${{ steps.codex_install.outputs.codex_version || 'unavailable' }}
         run: |
           $ErrorActionPreference = "Stop"
+          $gitSha = (git rev-parse HEAD | Out-String).Trim()
 
           $benchRoot = Join-Path $env:RUNNER_TEMP "pibot-win-bench"
           $dataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pb-win-bench-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -374,12 +375,12 @@ jobs:
               const mainBot = bots.find((b: any) => b.isMain);
               if (!mainBot) throw new Error("Main bot not found");
               for (let i = 1; i <= 3; i++) {
-                await peer.call("chat.send", { botId: mainBot.id, text: `Benchmark turn ${i}: ringkas isi folder kerja.` });
+                await peer.call("chat.send", { botId: mainBot.id, newTopic: i === 1 ? true : undefined, text: `Benchmark turn ${i}: ringkas isi folder kerja.` });
                 await waitIdle(peer, mainBot.id);
               }
               console.log(JSON.stringify({ ok: true, mode, turns: 3, requests: llm.counts() }));
             } finally {
-              close();
+              await close();
               await llm.stop();
             }
           } else if (mode === "external-codex") {
@@ -407,7 +408,7 @@ jobs:
               }
               console.log(JSON.stringify({ ok: true, mode, codexDetected: Boolean(codexEntry), adapterResult, createResult, turnOutcome }));
             } finally {
-              close();
+              await close();
             }
           }
           '@ | Set-Content -Path $driverPath -Encoding UTF8
@@ -429,6 +430,7 @@ jobs:
           $statePi["driver_exit_code"] = $piJob.ExitCode
           $statePi["driver_stdout"] = (Get-Content $piOut -Raw -ErrorAction SilentlyContinue)
           $statePi["driver_stderr"] = (Get-Content $piErr -Raw -ErrorAction SilentlyContinue)
+          Write-Host "State 2 driver exit=$($piJob.ExitCode) stdout=$($statePi['driver_stdout']) stderr=$($statePi['driver_stderr'])"
 
           # --- STATE 3: EXTERNAL AGENT (CODEX CLI ON WINDOWS) ---
           Write-Host "=== State 3: External agent (Codex CLI) ==="
@@ -453,21 +455,25 @@ jobs:
             $stateExt["driver_exit_code"] = $extJob.ExitCode
             $stateExt["driver_stdout"] = (Get-Content $extOut -Raw -ErrorAction SilentlyContinue)
             $stateExt["driver_stderr"] = (Get-Content $extErr -Raw -ErrorAction SilentlyContinue)
+            Write-Host "State 3 driver exit=$($extJob.ExitCode) stdout=$($stateExt['driver_stdout']) stderr=$($stateExt['driver_stderr'])"
           }
 
-          # Shutdown Pi Bot cleanly and remove temporary driver script
+          # Shutdown ONLY Pi Bot / codex child processes cleanly (never touch runner or pwsh)
           Remove-Item -Path $driverPath -Force -ErrorAction SilentlyContinue
           try {
-            $snapEnd = Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir
+            $snapEnd = Get-AppProcessSnapshot -RootPid $proc.Id -AppDir $unpackedDir -DataDirPath $dataDir -ExcludePid $PID
             foreach ($p in $snapEnd.processes) {
-              Stop-Process -Id $p.pid -Force -ErrorAction SilentlyContinue
+              if ($p.pid -eq $PID) { continue }
+              if ($p.name -match "^(Pi Bot|codex|claude)") {
+                Stop-Process -Id $p.pid -Force -ErrorAction SilentlyContinue
+              }
             }
           } catch {}
 
           $report = [ordered]@{
             measured_at_utc = (Get-Date).ToUniversalTime().ToString("o")
             target_ref = $env:TARGET_REF
-            git_sha = (git rev-parse HEAD).Trim()
+            git_sha = $gitSha
             github_run_id = $env:GITHUB_RUN_ID
             github_run_url = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
             host = $hostInfo
